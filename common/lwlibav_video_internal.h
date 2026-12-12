@@ -25,6 +25,7 @@
 #define LW_VFRAME_FLAG_CORRUPT             0x4
 #define LW_VFRAME_FLAG_INVISIBLE           0x8
 #define LW_VFRAME_FLAG_COUNTERPART_MISSING 0x10
+#define LW_VFRAME_FLAG_FIELD_RESYNC        0x20
 
 typedef struct
 {

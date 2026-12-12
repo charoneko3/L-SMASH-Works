@@ -69,6 +69,7 @@ typedef struct
     AVPacket                    pkt;
     uint32_t                    delay_count;
     lw_field_info_t             last_field_info;
+    int                         progressive_sequence;
     int                         mpeg12_video;   /* 0: neither MPEG-1 Video nor MPEG-2 Video
                                                  * 1: either MPEG-1 Video or MPEG-2 Video */
     int                         vc1_wmv3;       /* 0: neither VC-1 nor WMV3
@@ -1000,12 +1001,15 @@ static void create_video_frame_order_list
     int             enable_repeat   = 0;
     int             complete_frame  = 1;
     int             repeat_field    = 1;
+    uint32_t        field_resyncs   = 0;
+    uint32_t        field_triplings = 0;
     lw_field_info_t next_field_info = info[1].field_info;
     for( uint32_t i = 1; i <= frame_count; i++, order_count++ )
     {
         int             repeat_pict = info[i].repeat_pict;
         lw_field_info_t field_info  = info[i].field_info;
         int             field_shift = !(repeat_pict & 1);
+        info[i].flags &= ~LW_VFRAME_FLAG_FIELD_RESYNC;
         if( field_info == LW_FIELD_INFO_UNKNOWN )
         {
             /* Override with TFF or BFF. */
@@ -1025,7 +1029,14 @@ static void create_video_frame_order_list
                 order_count    -= 1;
             }
             else if( !repeat_field )
-                goto disable_repeat;
+            {
+                if( vsip->codec_id != AV_CODEC_ID_MPEG2VIDEO )
+                    goto disable_repeat;
+                info[i].flags |= LW_VFRAME_FLAG_FIELD_RESYNC;
+                repeat_field   = 1;
+                ++order_count;
+                ++field_resyncs;
+            }
         }
         if( post_opt->apply_repeat_flag )
             switch( repeat_pict )
@@ -1038,6 +1049,7 @@ static void create_video_frame_order_list
                     enable_repeat |= 1;
                     break;
                 case 2 :    /* field tripling */
+                    ++field_triplings;
                     repeat_field  ^= 1;
                     order_count   += repeat_field;
                     enable_repeat |= 1;
@@ -1055,6 +1067,8 @@ static void create_video_frame_order_list
         if( field_shift )
             next_field_info = field_info == LW_FIELD_INFO_TOP ? LW_FIELD_INFO_BOTTOM : LW_FIELD_INFO_TOP;
     }
+    if( field_resyncs * UINT64_C(20) > field_triplings )
+        goto disable_repeat;
     if( !enable_repeat || allocate_frame_cache_buffers( vohp ) < 0 )
         goto disable_repeat;
     /* Create order list. */
@@ -1077,11 +1091,20 @@ static void create_video_frame_order_list
             correction_ts = (info[2].pts - info[1].pts) / (info[1].repeat_pict + 1);
     }
     complete_frame  = 1;
+    lw_field_info_t last_tripling_field = LW_FIELD_INFO_UNKNOWN;
     for( uint32_t i = 1; i <= frame_count; i++ )
     {
         /* Check repeat_pict and field dominance. */
         int             repeat_pict = info[i].repeat_pict;
         lw_field_info_t field_info  = info[i].field_info;
+        if( info[i].flags & LW_VFRAME_FLAG_FIELD_RESYNC )
+        {
+            /* Complete the previous tripling without changing the requested field dominance. */
+            if( last_tripling_field == LW_FIELD_INFO_TOP )
+                order_list[b_count++].bottom = i - 1;
+            else if( last_tripling_field == LW_FIELD_INFO_BOTTOM )
+                order_list[t_count++].top = i - 1;
+        }
         order_list[t_count++].top    = i;
         order_list[b_count++].bottom = i;
         if( post_opt->apply_repeat_flag )
@@ -1102,6 +1125,7 @@ static void create_video_frame_order_list
                         order_list[t_count++].top = i;
                     else if( field_info == LW_FIELD_INFO_BOTTOM )
                         order_list[b_count++].bottom = i;
+                    last_tripling_field = field_info;
                     break;
                 default :
                     break;
@@ -1773,6 +1797,31 @@ static int get_picture_type
     return helper->parser_ctx->pict_type > 0 ? helper->parser_ctx->pict_type : 0;
 }
 
+static lw_field_info_t get_mpeg2_field_info
+(
+    lwindex_helper_t *helper,
+    const AVPacket   *pkt
+)
+{
+    const uint8_t *data = pkt->data;
+    for( int i = 0; i <= pkt->size - 5; i++ )
+    {
+        if( data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1 || data[i + 3] != 0xB5 )
+            continue;
+        int extension_id = data[i + 4] >> 4;
+        if( extension_id == 1 && i <= pkt->size - 6 )
+            helper->progressive_sequence = !!(data[i + 5] & 0x08);
+        else if( extension_id == 8 )
+        {
+            /* The sequence extension precedes the picture coding extension. */
+            if( !helper->progressive_sequence && i <= pkt->size - 8 && (data[i + 6] & 0x03) == 3 )
+                return (data[i + 7] & 0x80) ? LW_FIELD_INFO_TOP : LW_FIELD_INFO_BOTTOM;
+            break;
+        }
+    }
+    return LW_FIELD_INFO_UNKNOWN;
+}
+
 /* Return ticks_per_frame.
  *
  * This function is a workaround mainly for lagged ticks_per_frame determination of the libavcodec MPEG-1/2 decoder. Apparently,
@@ -2397,6 +2446,10 @@ static int create_index
             lw_field_info_t field_info;
             if( helper->parser_ctx )
             {
+                /* Track MPEG-2 sequence changes even when the parser reports the field order. */
+                lw_field_info_t mpeg2_field_info = pkt_ctx->codec_id == AV_CODEC_ID_MPEG2VIDEO
+                                                ? get_mpeg2_field_info( helper, &pkt )
+                                                : LW_FIELD_INFO_UNKNOWN;
                 /* The ProRes parser reports the field order of an interlaced frame via
                  * picture_structure, but every ProRes packet contains both fields, i.e. it is always a frame coded picture. */
                 if( ( helper->parser_ctx->picture_structure == AV_PICTURE_STRUCTURE_TOP_FIELD
@@ -2419,6 +2472,9 @@ static int create_index
                     else if( helper->parser_ctx->field_order == AV_FIELD_BB
                           || helper->parser_ctx->field_order == AV_FIELD_BT )
                         field_info = LW_FIELD_INFO_BOTTOM;
+                    else if( mpeg2_field_info != LW_FIELD_INFO_UNKNOWN )
+                        /* The MPEG-2 parser drops TFF for progressive pictures. */
+                        field_info = mpeg2_field_info;
                     else
                         field_info = helper->last_field_info;
                     if( get_ticks_per_frame( pkt_ctx ) == 2 && helper->parser_ctx->repeat_pict != 0 )
