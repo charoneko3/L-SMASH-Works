@@ -20,6 +20,8 @@
 
 /* This file is available under an ISC license. */
 
+#include <string.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #include "osdep.h"
@@ -114,6 +116,14 @@ static inline int lavf_open_file
     if( avformat_find_stream_info( *format_ctx, NULL ) < 0 )
     {
         lw_log_show( lhp, LW_LOG_FATAL, "Failed to avformat_find_stream_info." );
+        return -1;
+    }
+    /* Discard MPEG-TS packets left over from probing duration near the end of the file. */
+    if( !strcmp( (*format_ctx)->iformat->name, "mpegts" )
+     && (*format_ctx)->pb && ((*format_ctx)->pb->seekable & AVIO_SEEKABLE_NORMAL)
+     && av_seek_frame( *format_ctx, -1, 0, AVSEEK_FLAG_BYTE ) < 0 )
+    {
+        lw_log_show( lhp, LW_LOG_FATAL, "Failed to av_seek_frame." );
         return -1;
     }
     return 0;
